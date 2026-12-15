@@ -361,6 +361,506 @@ async def test_run_with_task_response_no_artifacts(a2a_agent: A2AAgent, mock_a2a
     assert response.response_id == "task-empty"
 
 
+# region Terminal Task status messages
+
+
+@mark.parametrize("route", ["run", "stream", "poll"])
+@mark.parametrize(
+    "state",
+    [
+        TaskState.TASK_STATE_COMPLETED,
+        TaskState.TASK_STATE_FAILED,
+        TaskState.TASK_STATE_CANCELED,
+        TaskState.TASK_STATE_REJECTED,
+    ],
+    ids=["completed", "failed", "canceled", "rejected"],
+)
+async def test_terminal_task_status_message_is_returned(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, route: str, state: TaskState
+) -> None:
+    """A terminal Task's status.message is returned through run() and poll_task()."""
+    message_id = f"status-{route}-{state}"
+    answer = "Final answer from task status"
+    status_message = A2AMessage(
+        message_id=message_id,
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text=answer)],
+    )
+    task = Task(
+        id="task-status-only",
+        context_id="ctx-status-only",
+        status=TaskStatus(state=state, message=status_message),
+    )
+
+    if route == "poll":
+        mock_a2a_client.get_task_response = task
+        response = await a2a_agent.poll_task(A2AContinuationToken(task_id=task.id, context_id=task.context_id))
+    else:
+        mock_a2a_client.responses.append(StreamResponse(task=task))
+        if route == "stream":
+            response_stream = a2a_agent.run("Hello", stream=True)
+            updates = [update async for update in response_stream]
+            response = await response_stream.get_final_response()
+            assert len(updates) == 1
+            assert updates[0].message_id == message_id
+        else:
+            response = await a2a_agent.run("Hello")
+
+    assert len(response.messages) == 1
+    assert response.messages[0].text == answer
+    assert response.messages[0].message_id == message_id
+
+
+async def test_terminal_task_status_message_metadata_joins_history_message_with_same_id(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    """History that already carries the status message keeps one copy and gains the status copy's metadata."""
+    history_message = A2AMessage(
+        message_id="shared-message-id",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="History answer")],
+        metadata={"history_key": "history_value"},
+    )
+    status_message = A2AMessage(
+        message_id="shared-message-id",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Status answer")],
+        metadata={"status_key": "status_value"},
+    )
+    task = Task(
+        id="task-shared-message",
+        context_id="ctx-shared-message",
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=status_message),
+        history=[history_message],
+        metadata={"task_key": "task_value"},
+    )
+    mock_a2a_client.responses.append(StreamResponse(task=task))
+
+    response_stream = a2a_agent.run("Hello", stream=True)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert [update.text for update in updates] == ["History answer"]
+    assert len(response.messages) == 1
+    assert response.messages[0].text == "History answer"
+    assert response.messages[0].message_id == "shared-message-id"
+    assert response.additional_properties["a2a"] == {
+        "history_key": "history_value",
+        "status_key": "status_value",
+        "task_key": "task_value",
+    }
+
+
+async def test_terminal_task_status_message_with_same_text_and_different_id_is_preserved(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    """Distinct protocol message IDs are preserved even when their text is identical."""
+    history_message = A2AMessage(
+        message_id="history-message-id",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Same text")],
+    )
+    status_message = A2AMessage(
+        message_id="status-message-id",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Same text")],
+    )
+    task = Task(
+        id="task-distinct-messages",
+        context_id="ctx-distinct-messages",
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=status_message),
+        history=[history_message],
+    )
+    mock_a2a_client.responses.append(StreamResponse(task=task))
+
+    response_stream = a2a_agent.run("Hello", stream=True)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert [update.text for update in updates] == ["Same text", "Same text"]
+    assert [update.message_id for update in updates] == ["history-message-id", "status-message-id"]
+    assert len(response.messages) == 2
+
+
+async def test_terminal_task_status_message_follows_artifacts_in_order(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    """A terminal status message is appended after existing task artifacts."""
+    task = Task(
+        id="task-artifacts-and-status",
+        context_id="ctx-artifacts-and-status",
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_COMPLETED,
+            message=A2AMessage(
+                message_id="status-message-id",
+                role=A2ARole.ROLE_USER,
+                parts=[
+                    Part(text="Status message"),
+                    Part(url="https://example.test/status.bin", media_type="application/octet-stream"),
+                ],
+                metadata={"status_key": "status_value"},
+            ),
+        ),
+        artifacts=[
+            Artifact(artifact_id="artifact-one", parts=[Part(text="First artifact")]),
+            Artifact(artifact_id="artifact-two", parts=[Part(text="Second artifact")]),
+        ],
+        metadata={"task_key": "task_value"},
+    )
+    mock_a2a_client.responses.append(StreamResponse(task=task))
+
+    response_stream = a2a_agent.run("Hello", stream=True)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert [message.text for message in response.messages] == [
+        "First artifact",
+        "Second artifact",
+        "Status message",
+    ]
+    assert [message.message_id for message in response.messages] == [
+        "artifact-one",
+        "artifact-two",
+        "status-message-id",
+    ]
+    status_update = updates[-1]
+    assert status_update.role == "user"
+    assert status_update.contents[1].type == "uri"
+    assert status_update.contents[1].uri == "https://example.test/status.bin"
+    assert status_update.additional_properties is not None
+    assert status_update.additional_properties["a2a"] == {
+        "status_key": "status_value",
+        "task_key": "task_value",
+    }
+
+
+@mark.parametrize("streamed", [False, True], ids=["snapshot-artifact", "streamed-artifact"])
+async def test_terminal_task_status_message_sharing_an_artifact_id_stays_a_distinct_message(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, streamed: bool
+) -> None:
+    """An artifact and a status message with the same A2A ID stay two messages in the final response."""
+    shared_id = "shared-a2a-id"
+    artifact_text = '{"artifact": true}'
+    artifact = Artifact(artifact_id=shared_id, parts=[Part(text=artifact_text)])
+    task = Task(
+        id="task-status-after-artifact",
+        context_id="ctx-status-after-artifact",
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_COMPLETED,
+            message=A2AMessage(
+                message_id=shared_id,
+                role=A2ARole.ROLE_AGENT,
+                parts=[Part(text="Status message")],
+            ),
+        ),
+        artifacts=[artifact],
+    )
+    if streamed:
+        artifact_event = TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=artifact,
+            append=False,
+        )
+        mock_a2a_client.responses.append(StreamResponse(artifact_update=artifact_event))
+    mock_a2a_client.responses.append(StreamResponse(task=task))
+
+    response_stream = a2a_agent.run("Hello", stream=True)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert [update.text for update in updates] == [artifact_text, "Status message"]
+    assert len(response.messages) == 2
+    assert [message.text for message in response.messages] == [artifact_text, "Status message"]
+    assert response.messages[0].message_id == shared_id
+    assert response.messages[1].message_id not in (None, "", shared_id)
+
+
+async def test_terminal_task_status_message_without_id_stays_apart_from_artifacts(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    """A status message without a message ID is a message of its own, not part of an artifact's."""
+    task = Task(
+        id="task-status-without-id",
+        context_id="ctx-status-without-id",
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_COMPLETED,
+            message=A2AMessage(
+                role=A2ARole.ROLE_AGENT,
+                parts=[Part(text="Done")],
+            ),
+        ),
+        artifacts=[Artifact(artifact_id="artifact-one", parts=[Part(text='{"ok": true}')])],
+    )
+    mock_a2a_client.responses.append(StreamResponse(task=task))
+
+    response = await a2a_agent.run("Hello")
+
+    assert [message.text for message in response.messages] == ['{"ok": true}', "Done"]
+
+
+@mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_terminal_status_update_and_task_do_not_repeat_same_message_identity(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, stream: bool
+) -> None:
+    """A terminal status event and Task with one protocol message ID yield one response."""
+    answer = "Terminal response"
+    message = A2AMessage(
+        message_id="terminal-message-id",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text=answer)],
+    )
+    task_id = "task-terminal-message"
+    context_id = "ctx-terminal-message"
+    status = TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=message)
+    status_event = TaskStatusUpdateEvent(task_id=task_id, context_id=context_id, status=status)
+    task = Task(id=task_id, context_id=context_id, status=status)
+    mock_a2a_client.responses.extend([StreamResponse(status_update=status_event), StreamResponse(task=task)])
+
+    if stream:
+        response_stream = a2a_agent.run("Hello", stream=True)
+        updates = [update async for update in response_stream]
+        response = await response_stream.get_final_response()
+        assert response.text == answer
+        assert [update.text for update in updates if update.contents] == [answer]
+        assert [update.message_id for update in updates if update.contents] == ["terminal-message-id"]
+    else:
+        response = await a2a_agent.run("Hello")
+        assert response.text == answer
+
+
+@mark.parametrize("sequence", ["task-then-status", "status-then-task"], ids=["task-status", "status-task"])
+async def test_duplicate_task_message_keeps_last_metadata(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, sequence: str
+) -> None:
+    """Duplicate content is suppressed while the last A2A metadata is retained."""
+    answer = "Terminal response"
+    message_id = "metadata-message-id"
+    task_message = A2AMessage(
+        message_id=message_id,
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text=answer)],
+        metadata={"task_message_key": "task_message_value"},
+    )
+    status_message = A2AMessage(
+        message_id=message_id,
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text=answer)],
+        metadata={"status_message_key": "status_message_value"},
+    )
+    task = Task(
+        id="task-metadata-message",
+        context_id="ctx-metadata-message",
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=task_message),
+        metadata={"task_key": "task_value"},
+    )
+    status_event = TaskStatusUpdateEvent(
+        task_id=task.id,
+        context_id=task.context_id,
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=status_message),
+        metadata={"status_event_key": "status_event_value"},
+    )
+    if sequence == "task-then-status":
+        mock_a2a_client.responses.extend([StreamResponse(task=task), StreamResponse(status_update=status_event)])
+        expected_metadata = {
+            "status_message_key": "status_message_value",
+            "status_event_key": "status_event_value",
+        }
+        duplicate_raw: Task | TaskStatusUpdateEvent = status_event
+    else:
+        mock_a2a_client.responses.extend([StreamResponse(status_update=status_event), StreamResponse(task=task)])
+        expected_metadata = {"task_message_key": "task_message_value", "task_key": "task_value"}
+        duplicate_raw = task
+
+    response_stream = a2a_agent.run("Hello", stream=True)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert [update.text for update in updates if update.contents] == [answer]
+    [metadata_update] = [update for update in updates if not update.contents]
+    assert metadata_update.message_id == message_id
+    assert metadata_update.role == "assistant"
+    assert metadata_update.additional_properties == {"a2a": expected_metadata, "a2a_metadata": expected_metadata}
+    assert metadata_update.raw_representation == duplicate_raw
+    assert response.text == answer
+    combined_metadata = {
+        "task_message_key": "task_message_value",
+        "task_key": "task_value",
+        "status_message_key": "status_message_value",
+        "status_event_key": "status_event_value",
+    }
+    assert response.additional_properties["a2a"] == combined_metadata
+    assert response.additional_properties["a2a_metadata"] == combined_metadata
+    assert response.raw_representation is not None
+    assert response.raw_representation[-1] == duplicate_raw
+
+
+@mark.parametrize(
+    "sequence",
+    ["task-then-status", "task-then-message", "repeated-task"],
+    ids=["task-status", "task-message", "task-task"],
+)
+@mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_terminal_task_message_identity_is_not_emitted_again(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, sequence: str, stream: bool
+) -> None:
+    """A terminal Task message is emitted once when the same ID reappears later in its run."""
+    answer = "Terminal response"
+    message = A2AMessage(
+        message_id="terminal-message-id",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text=answer)],
+    )
+    task_id = "task-terminal-message"
+    context_id = "ctx-terminal-message"
+    task = Task(
+        id=task_id,
+        context_id=context_id,
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=message),
+    )
+    if sequence == "task-then-status":
+        status_event = TaskStatusUpdateEvent(
+            task_id=task_id,
+            context_id=context_id,
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=message),
+        )
+        mock_a2a_client.responses.extend([StreamResponse(task=task), StreamResponse(status_update=status_event)])
+    elif sequence == "task-then-message":
+        standalone_copy = A2AMessage(
+            message_id="terminal-message-id",
+            role=A2ARole.ROLE_AGENT,
+            task_id=task_id,
+            context_id=context_id,
+            parts=[Part(text=answer)],
+        )
+        mock_a2a_client.responses.extend([StreamResponse(task=task), StreamResponse(message=standalone_copy)])
+    else:
+        mock_a2a_client.responses.extend([StreamResponse(task=task), StreamResponse(task=task)])
+
+    if stream:
+        response_stream = a2a_agent.run("Hello", stream=True)
+        updates = [update async for update in response_stream]
+        response = await response_stream.get_final_response()
+        assert [update.text for update in updates if update.contents] == [answer]
+    else:
+        response = await a2a_agent.run("Hello")
+    assert response.text == answer
+
+
+async def test_terminal_task_does_not_repeat_status_message_emitted_by_working_snapshot(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    """The finalized response contains the status message once when a working snapshot already surfaced it."""
+    message = A2AMessage(
+        message_id="retained-status-message",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Final answer")],
+    )
+    task_id = "task-retained-status"
+    context_id = "ctx-retained-status"
+    working = Task(
+        id=task_id, context_id=context_id, status=TaskStatus(state=TaskState.TASK_STATE_WORKING, message=message)
+    )
+    terminal = Task(
+        id=task_id,
+        context_id=context_id,
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=message),
+    )
+    mock_a2a_client.responses.extend([StreamResponse(task=working), StreamResponse(task=terminal)])
+
+    response_stream = a2a_agent.run("Hello", stream=True)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert [update.text for update in updates if update.contents] == ["Final answer"]
+    assert len(response.messages) == 1
+    assert response.messages[0].text == "Final answer"
+    assert _get_operation_state(response) == "terminal"
+
+
+@mark.parametrize("sequence", ["task-status", "status-task", "task-task", "status-status", "message-task"])
+@mark.parametrize("metadata", [False, True], ids=["without-metadata", "with-metadata"])
+@mark.parametrize("background", [False, True], ids=["foreground", "background"])
+@mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_duplicate_terminal_message_preserves_response_and_terminal_state(
+    a2a_agent: A2AAgent,
+    mock_a2a_client: MockA2AClient,
+    sequence: str,
+    metadata: bool,
+    background: bool,
+    stream: bool,
+) -> None:
+    """A duplicate retains metadata and terminal control without replacing the already emitted answer."""
+    message = A2AMessage(
+        message_id="terminal-answer",
+        task_id="terminal-task",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Final answer")],
+        metadata={"message_key": "message_value"} if metadata else None,
+    )
+    status = TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=message)
+    task = Task(
+        id=message.task_id,
+        context_id="terminal-context",
+        status=status,
+        metadata={"task_key": "task_value"} if metadata else None,
+    )
+    status_event = TaskStatusUpdateEvent(
+        task_id=task.id,
+        context_id=task.context_id,
+        status=status,
+        metadata={"event_key": "event_value"} if metadata else None,
+    )
+    items = {
+        "task": StreamResponse(task=task),
+        "status": StreamResponse(status_update=status_event),
+        "message": StreamResponse(message=message),
+    }
+    mock_a2a_client.responses.append(
+        StreamResponse(
+            task=Task(
+                id=task.id,
+                context_id=task.context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+    )
+    mock_a2a_client.responses.extend(items[item] for item in sequence.split("-"))
+
+    if stream:
+        response_stream = a2a_agent.run("Hello", stream=True, background=background)
+        updates = [update async for update in response_stream]
+        response = await response_stream.get_final_response()
+        assert [update.text for update in updates if update.contents] == ["Final answer"]
+        assert updates[-1].contents == []
+        assert updates[-1].merge_mode is None
+        assert _get_operation_state(updates[-1]) == "terminal"
+        assert updates[-1].continuation_token is None
+        if background:
+            assert AgentResponse.from_updates(updates[:1]).continuation_token is not None
+    else:
+        response = await a2a_agent.run("Hello", background=background)
+
+    assert len(response.messages) == 1
+    assert response.messages[0].message_id == message.message_id
+    assert response.text == "Final answer"
+    assert response.continuation_token is None
+    assert _get_operation_state(response) == "terminal"
+    if not metadata:
+        assert not response.additional_properties
+        return
+    expected_metadata = {"message_key": "message_value"}
+    if "task" in sequence:
+        expected_metadata["task_key"] = "task_value"
+    if "status" in sequence:
+        expected_metadata["event_key"] = "event_value"
+    assert response.additional_properties["a2a"] == expected_metadata
+    assert response.additional_properties["a2a_metadata"] == expected_metadata
+
+
+# endregion
+
+
 async def test_run_with_unknown_response_type_raises_error(a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient) -> None:
     """Test run() method with unknown response type raises NotImplementedError."""
     # An empty StreamResponse has no payload set (WhichOneof returns None)

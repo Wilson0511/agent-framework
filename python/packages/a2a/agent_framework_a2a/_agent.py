@@ -84,6 +84,53 @@ def _a2a_metadata_properties(metadata: Mapping[str, Any] | None) -> dict[str, An
     }
 
 
+class _EmittedMessageIds:
+    """Protocol message IDs whose content a run already emitted, keyed by task.
+
+    Task representations (snapshots and status events) and standalone messages are
+    counted apart: a standalone message is reduced to metadata only when a task
+    representation already carried its content, so two standalone messages with one
+    ID keep their replace semantics.
+    """
+
+    def __init__(self) -> None:
+        self._from_tasks: dict[str, set[str]] = {}
+        self._standalone: dict[str, set[str]] = {}
+
+    def emitted_by_task(self, task_id: str | None, message_id: str | None) -> bool:
+        """Return whether a task representation already emitted the content of a message."""
+        return bool(task_id and message_id and message_id in self._from_tasks.get(task_id, set()))
+
+    def emitted(self, task_id: str | None, message_id: str | None) -> bool:
+        """Return whether any representation already emitted the content of a message."""
+        return self.emitted_by_task(task_id, message_id) or bool(
+            task_id and message_id and message_id in self._standalone.get(task_id, set())
+        )
+
+    def record_task(self, task_id: str | None, message_id: str | None) -> None:
+        """Record content that a task representation emitted."""
+        if task_id and message_id:
+            self._from_tasks.setdefault(task_id, set()).add(message_id)
+
+    def record_standalone(self, task_id: str | None, message_id: str | None) -> None:
+        """Record content that a standalone message emitted."""
+        if task_id and message_id:
+            self._standalone.setdefault(task_id, set()).add(message_id)
+
+
+def _task_message_update_id(message_id: str | None, *, artifact_ids: set[str], task_id: str) -> str | None:
+    """Return the framework message ID for a protocol message of a terminal Task.
+
+    One framework ``message_id`` merges updates into a single message, and artifacts
+    already use their ``artifact_id`` as that ID. A protocol message that reuses an
+    artifact ID, or that has no ID to keep it apart from artifacts, therefore gets an
+    ID of its own instead of appending its text to the artifact.
+    """
+    if not artifact_ids or (message_id and message_id not in artifact_ids):
+        return message_id
+    return f"message:{message_id or task_id}"
+
+
 def _read_a2a_metadata(additional_properties: Mapping[str, Any]) -> Any:
     """Read canonical A2A metadata, warning only for legacy-only input."""
     if _A2A_METADATA_KEY in additional_properties:
@@ -691,6 +738,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         all_updates: list[AgentResponseUpdate] = []
         seen_user_input_request_ids: set[str] = set()
         streamed_artifact_ids_by_task: dict[str, set[str]] = {}
+        emitted_messages = _EmittedMessageIds()
         last_task_id: str | None = None
         last_context_id: str | None = None
         last_task_state: TaskState | None = None
@@ -717,6 +765,13 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     additional_properties=_a2a_metadata_properties(metadata),
                     raw_representation=msg,
                 )
+                if contents:
+                    if emitted_messages.emitted_by_task(msg.task_id, msg.message_id):
+                        # A Task snapshot or status event already delivered this message: keep its metadata only.
+                        update.contents = []
+                        update.merge_mode = None
+                    else:
+                        emitted_messages.record_standalone(msg.task_id, msg.message_id)
                 all_updates.append(update)
                 yield update
             elif payload_type == "task":
@@ -732,6 +787,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     emit_intermediate=emit_intermediate,
                     input_request_occurrence_id=input_request_occurrence_id,
                     streamed_artifact_ids=streamed_artifact_ids_by_task.get(task.id),
+                    emitted_messages=emitted_messages,
                 )
                 updates = self._deduplicate_user_input_request_updates(updates, seen_user_input_request_ids)
                 if task.status.state in TERMINAL_TASK_STATES:
@@ -754,12 +810,26 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 if status_event.context_id:
                     last_context_id = status_event.context_id
                 last_task_state = status_event.status.state
+                terminal_message_id = (
+                    status_event.status.message.message_id
+                    if status_event.status.state in TERMINAL_TASK_STATES and status_event.status.HasField("message")
+                    else None
+                )
+                is_duplicate_terminal_message = emitted_messages.emitted(status_event.task_id, terminal_message_id)
                 updates = self._updates_from_task_update_event(
                     status_event,
                     background=background,
                     input_request_occurrence_id=input_request_occurrence_id,
                 )
                 updates = self._deduplicate_user_input_request_updates(updates, seen_user_input_request_ids)
+                if is_duplicate_terminal_message:
+                    for update in updates:
+                        # The content is already in the stream. Keep the metadata and the terminal
+                        # marker, but do not replace the message that carries the content.
+                        update.contents = []
+                        update.merge_mode = None
+                elif terminal_message_id and any(update.contents for update in updates):
+                    emitted_messages.record_task(status_event.task_id, terminal_message_id)
                 is_terminal = status_event.status.state in TERMINAL_TASK_STATES
                 is_input_required = status_event.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
                 if emit_intermediate:
@@ -887,10 +957,13 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         emit_intermediate: bool = False,
         input_request_occurrence_id: str | None = None,
         streamed_artifact_ids: set[str] | None = None,
+        emitted_messages: _EmittedMessageIds | None = None,
     ) -> list[AgentResponseUpdate]:
         """Convert an A2A Task into AgentResponseUpdate(s).
 
-        Terminal tasks produce updates from their artifacts/history.
+        Terminal tasks produce updates from their artifacts/history and from the
+        status message, which follows them. A protocol message whose content
+        ``emitted_messages`` already recorded contributes its metadata only.
         In-progress tasks produce a continuation token update when
         ``background=True``.  When ``emit_intermediate=True`` (typically
         set for streaming callers), any message content attached to an
@@ -922,6 +995,37 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
 
         if status.state in TERMINAL_TASK_STATES:
             task_messages = self._parse_messages_from_task(task)
+            # The status message is protocol output like a history item, so it is returned
+            # as well. Artifacts stay the channel for task results and come first.
+            status_message = status.message if status.HasField("message") and status.message.parts else None
+            if status_message is not None:
+                status_contents = self._parse_contents_from_a2a(status_message.parts)
+                if status_contents:
+                    status_properties = MessageToDict(status_message.metadata) if status_message.metadata else {}
+                    history_copy = next(
+                        (
+                            task_message
+                            for task_message in task_messages
+                            if isinstance(task_message.raw_representation, A2AMessage)
+                            and status_message.message_id
+                            and task_message.raw_representation.message_id == status_message.message_id
+                        ),
+                        None,
+                    )
+                    if history_copy is None:
+                        task_messages.append(
+                            Message(
+                                role="assistant" if status_message.role == A2ARole.ROLE_AGENT else "user",
+                                contents=status_contents,
+                                message_id=status_message.message_id,
+                                additional_properties=status_properties,
+                                raw_representation=status_message,
+                            )
+                        )
+                    else:
+                        # History already carries the message. Keep that content and add what the
+                        # status copy knows about it.
+                        history_copy.additional_properties.update(status_properties)
             if task.artifacts and streamed_artifact_ids:
                 task_messages = [
                     message
@@ -929,20 +1033,38 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     if getattr(message.raw_representation, "artifact_id", None) not in streamed_artifact_ids
                 ]
             if task_messages:
-                updates = [
-                    AgentResponseUpdate(
-                        contents=message.contents,
-                        role=message.role,
+                artifact_ids = {artifact.artifact_id for artifact in task.artifacts} | (streamed_artifact_ids or set())
+                updates: list[AgentResponseUpdate] = []
+                for task_message in task_messages:
+                    raw_message = task_message.raw_representation
+                    protocol_message = raw_message if isinstance(raw_message, A2AMessage) else None
+                    message_id = (
+                        protocol_message.message_id
+                        if protocol_message is not None
+                        else getattr(raw_message, "artifact_id", None)
+                    )
+                    is_repeated_message = (
+                        protocol_message is not None
+                        and emitted_messages is not None
+                        and emitted_messages.emitted(task.id, message_id)
+                    )
+                    update_id = message_id
+                    if protocol_message is not None and not is_repeated_message:
+                        update_id = _task_message_update_id(message_id, artifact_ids=artifact_ids, task_id=task.id)
+                    update = AgentResponseUpdate(
+                        contents=[] if is_repeated_message else task_message.contents,
+                        role=task_message.role,
                         response_id=task.id,
-                        message_id=getattr(message.raw_representation, "artifact_id", None),
+                        message_id=update_id,
                         additional_properties=_a2a_metadata_properties({
-                            **message.additional_properties,
+                            **task_message.additional_properties,
                             **(task_metadata or {}),
                         }),
                         raw_representation=task,
                     )
-                    for message in task_messages
-                ]
+                    updates.append(update)
+                    if update.contents and protocol_message is not None and emitted_messages is not None:
+                        emitted_messages.record_task(task.id, message_id)
                 _set_operation_state(updates[-1], "terminal")
                 return updates
             if task.artifacts:
@@ -998,6 +1120,9 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         ):
             contents = self._parse_contents_from_a2a(status.message.parts, merge_mode="replace")
             if contents:
+                if emitted_messages is not None:
+                    # A terminal snapshot that retains this message must not emit it again.
+                    emitted_messages.record_task(task.id, status.message.message_id)
                 return [
                     _with_operation_state(
                         AgentResponseUpdate(
